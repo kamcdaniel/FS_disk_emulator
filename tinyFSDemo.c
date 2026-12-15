@@ -8,7 +8,7 @@ int fillBufferWithPhrase(char *phrase, char *buffer, int size) {
     int index = 0;
     int i;
 
-    if (phrase == NULL || buffer == NULL || size <= 0 || size < strlen(phrase))
+    if (phrase == NULL || buffer == NULL || size <= 0 || size < (int)strlen(phrase))
         return -1;
 
     while (index < size) {
