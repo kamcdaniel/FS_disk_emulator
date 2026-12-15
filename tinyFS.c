@@ -1,12 +1,18 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
-#include <sys/stat.h>
+#include <stdio.h>
+#include <unistd.h>
+
+#include "tinyFS.h"
+#include "libDisk.h"
 
 static int mountedDisk = -1;
 static int numBlocks = 0;
 
 #define MAX_OPEN_FILES 16 // arbitrary limit for the maximum number of open files
+#define DIRECTORY_OFFSET 19
+#define PARENT_OFFSET 20
 
 typedef struct {
     int in_use;
@@ -15,6 +21,75 @@ typedef struct {
 } FileDescriptorEntry;
 
 FileDescriptorEntry fdTable[MAX_OPEN_FILES];
+
+int validName(char *name) {
+    int length;
+
+    if (name == NULL)
+        return 0;
+    length = strlen(name);
+    if (length < 1 || length > 10)
+        return 0;
+    for (int i = 0; i < length; i++)
+        if (!((name[i] >= 'a' && name[i] <= 'z') ||
+              (name[i] >= 'A' && name[i] <= 'Z') ||
+              (name[i] >= '0' && name[i] <= '9')))
+            return 0;
+    return 1;
+}
+
+int isDirectory(unsigned char *block) {
+    return block[DIRECTORY_OFFSET] == 1;
+}
+
+int parentOf(unsigned char *block) {
+    return block[PARENT_OFFSET];
+}
+
+int findChild(int parentBlock, char *name, int directoryOnly) {
+    unsigned char block[BLOCKSIZE];
+
+    for (int i = 1; i < numBlocks; i++) {
+        if (readBlock(mountedDisk, i, block) < 0)
+            return -1;
+        if (block[0] == 2 && block[1] == 0x44 &&
+            parentOf(block) == parentBlock &&
+            strcmp((char *)&block[4], name) == 0 &&
+            (!directoryOnly || isDirectory(block)))
+            return i;
+    }
+    return -1;
+}
+
+int findParent(char *path, char *name) {
+    unsigned char superblock[BLOCKSIZE];
+    char pathCopy[256];
+    char *part;
+    int parentBlock;
+
+    if (readBlock(mountedDisk, 0, superblock) < 0)
+        return -1;
+    parentBlock = superblock[4];
+    strncpy(pathCopy, path, sizeof(pathCopy) - 1);
+    pathCopy[sizeof(pathCopy) - 1] = '\0';
+    if (pathCopy[0] == '/')
+        memmove(pathCopy, pathCopy + 1, strlen(pathCopy));
+
+    part = strtok(pathCopy, "/");
+    if (part == NULL)
+        return -1;
+    while (1) {
+        char *next = strtok(NULL, "/");
+        if (next == NULL) {
+            strcpy(name, part);
+            return parentBlock;
+        }
+        parentBlock = findChild(parentBlock, part, 1);
+        if (parentBlock < 0)
+            return -1;
+        part = next;
+    }
+}
 
 /* Makes a blank TinyFS file system of size nBytes on the unix file
 specified by ‘filename’. This function should use the emulated disk library
@@ -66,6 +141,8 @@ int tfs_mkfs(char *filename, int nBytes) {
 
             // store root directory name
             memcpy(&block[4], "root", 4);
+            block[DIRECTORY_OFFSET] = 1;
+            block[PARENT_OFFSET] = 0;
         }
 
         else {
@@ -154,7 +231,7 @@ int tfs_unmount(void) {
 }
 
 // helper function for tfs_openFile creates a new file inode and returns its block number
-int createFile(char *name) {
+int createFile(char *name, int parentBlock, int directory) {
     unsigned char superblock[BLOCKSIZE];
     unsigned char freeData[BLOCKSIZE];
     unsigned char inode[BLOCKSIZE];
@@ -200,6 +277,8 @@ int createFile(char *name) {
 
     // store filename, including null terminator
     memcpy(&inode[4], name, strlen(name) + 1);
+    inode[DIRECTORY_OFFSET] = directory;
+    inode[PARENT_OFFSET] = parentBlock;
 
     // initialize file size to 0
     uint32_t fileSize = 0;
@@ -221,17 +300,17 @@ file system. Creates a dynamic resource table entry for the file, and
 returns a file descriptor (integer) that can be used to reference this
 entry while the filesystem is mounted. */
 fileDescriptor tfs_openFile(char *name) {
+    char baseName[16];
+    int parentBlock;
     // check if a disk is currently mounted and the name is valid
     if (mountedDisk < 0 || name == NULL) {
         return -1;
     }
+    parentBlock = findParent(name, baseName);
+    if (parentBlock < 0 || !validName(baseName))
+        return -1;
 
     // vallidate the filename length
-    int nameLength = strlen(name);
-    if (nameLength < 1) {
-        return -1;
-    }
-
     // find an available file descriptor in the table
     int fd = -1;
     for (int i = 0; i < MAX_OPEN_FILES; i++) {
@@ -270,7 +349,8 @@ fileDescriptor tfs_openFile(char *name) {
         // check if this block is an inode with block type and magic number
         if (block[0] == 2 && block[1] == 0x44) {
             // compare the filename stored in the inode with the requested name
-            if (strcmp((char *)&block[4], name) == 0) {
+            if (parentOf(block) == parentBlock &&
+                !isDirectory(block) && strcmp((char *)&block[4], baseName) == 0) {
                 inodeBlock = i;
                 break;
             }
@@ -278,7 +358,7 @@ fileDescriptor tfs_openFile(char *name) {
     }
 
     if (inodeBlock == -1) { // file does not exitst
-        inodeBlock = createFile(name);
+        inodeBlock = createFile(baseName, parentBlock, 0);
         if (inodeBlock < 0) {
             return -1;
         }
@@ -513,15 +593,279 @@ int tfs_writeFile(fileDescriptor FD, char *buffer, int size) {
     return 0;
 }
 
-/* deletes a file and marks its blocks as free on disk. */
-int tfs_deleteFile(fileDescriptor FD);
+int tfs_deleteFile(fileDescriptor FD) {
+    unsigned char inode[BLOCKSIZE];
+    unsigned char superblock[BLOCKSIZE];
+    int inodeBlock;
 
-/* reads one byte from the file and copies it to buffer, using the current
-file pointer location and incrementing it by one upon success. If the file
-pointer is already past the end of the file then tfs_readByte() should
-return an error and not increment the file pointer. */
-int tfs_readByte(fileDescriptor FD, char *buffer);
+    if (mountedDisk < 0 || FD < 0 || FD >= MAX_OPEN_FILES ||
+        fdTable[FD].in_use == 0)
+        return -1;
 
-/* change the file pointer location to offset (absolute). Returns
-success/error codes.*/
-int tfs_seek(fileDescriptor FD, int offset);
+    inodeBlock = fdTable[FD].inodeBlock;
+    if (readBlock(mountedDisk, inodeBlock, inode) < 0 ||
+        inode[0] != 2 || inode[1] != 0x44 || isDirectory(inode))
+        return -1;
+    if (freeDataBlocks(inodeBlock) < 0 ||
+        readBlock(mountedDisk, 0, superblock) < 0)
+        return -1;
+
+    memset(inode, 0, BLOCKSIZE);
+    inode[0] = 4;
+    inode[1] = 0x44;
+    inode[2] = superblock[2];
+    superblock[2] = inodeBlock;
+
+    if (writeBlock(mountedDisk, inodeBlock, inode) < 0 ||
+        writeBlock(mountedDisk, 0, superblock) < 0)
+        return -1;
+
+    fdTable[FD].in_use = 0;
+    fdTable[FD].inodeBlock = -1;
+    fdTable[FD].filePointer = 0;
+    return 0;
+}
+
+int tfs_readByte(fileDescriptor FD, char *buffer) {
+    unsigned char inode[BLOCKSIZE];
+    unsigned char data[BLOCKSIZE];
+    uint32_t fileSize;
+    int currentBlock;
+    int blockIndex;
+    int byteIndex;
+
+    if (mountedDisk < 0 || buffer == NULL || FD < 0 || FD >= MAX_OPEN_FILES ||
+        fdTable[FD].in_use == 0)
+        return -1;
+    if (readBlock(mountedDisk, fdTable[FD].inodeBlock, inode) < 0)
+        return -1;
+    if (isDirectory(inode))
+        return -1;
+
+    memcpy(&fileSize, &inode[15], sizeof(fileSize));
+    if ((uint32_t)fdTable[FD].filePointer >= fileSize)
+        return -1;
+
+    blockIndex = fdTable[FD].filePointer / 252;
+    byteIndex = fdTable[FD].filePointer % 252;
+    currentBlock = inode[2];
+    for (int i = 0; i < blockIndex; i++) {
+        if (readBlock(mountedDisk, currentBlock, data) < 0)
+            return -1;
+        currentBlock = data[2];
+    }
+    if (readBlock(mountedDisk, currentBlock, data) < 0)
+        return -1;
+
+    *buffer = data[4 + byteIndex];
+    fdTable[FD].filePointer++;
+    return 0;
+}
+
+int tfs_seek(fileDescriptor FD, int offset) {
+    unsigned char inode[BLOCKSIZE];
+    uint32_t fileSize;
+
+    if (mountedDisk < 0 || FD < 0 || FD >= MAX_OPEN_FILES ||
+        fdTable[FD].in_use == 0 || offset < 0)
+        return -1;
+    if (readBlock(mountedDisk, fdTable[FD].inodeBlock, inode) < 0)
+        return -1;
+
+    memcpy(&fileSize, &inode[15], sizeof(fileSize));
+    if ((uint32_t)offset > fileSize)
+        return -1;
+    fdTable[FD].filePointer = offset;
+    return 0;
+}
+
+int tfs_rename(fileDescriptor FD, char *newName) {
+    unsigned char inode[BLOCKSIZE];
+    unsigned char block[BLOCKSIZE];
+
+    if (mountedDisk < 0 || FD < 0 || FD >= MAX_OPEN_FILES ||
+        fdTable[FD].in_use == 0 || !validName(newName))
+        return -1;
+    if (readBlock(mountedDisk, fdTable[FD].inodeBlock, inode) < 0 ||
+        isDirectory(inode))
+        return -1;
+    for (int i = 1; i < numBlocks; i++) {
+        if (readBlock(mountedDisk, i, block) == 0 && block[0] == 2 &&
+            block[1] == 0x44 && parentOf(block) == parentOf(inode) &&
+            strcmp((char *)&block[4], newName) == 0 &&
+            i != fdTable[FD].inodeBlock)
+            return -1;
+    }
+    memset(&inode[4], 0, 11);
+    memcpy(&inode[4], newName, strlen(newName));
+    return writeBlock(mountedDisk, fdTable[FD].inodeBlock, inode);
+}
+
+int tfs_readdir(void) {
+    unsigned char superblock[BLOCKSIZE];
+    unsigned char block[BLOCKSIZE];
+    int rootBlock;
+
+    if (mountedDisk < 0 || readBlock(mountedDisk, 0, superblock) < 0)
+        return -1;
+    rootBlock = superblock[4];
+    for (int i = 1; i < numBlocks; i++) {
+        if (i != rootBlock && readBlock(mountedDisk, i, block) == 0 &&
+            block[0] == 2 && block[1] == 0x44)
+            printf("%s%s\n", isDirectory(block) ? "[dir] " : "",
+                   (char *)&block[4]);
+    }
+    return 0;
+}
+
+int freeInode(int inodeBlock) {
+    unsigned char inode[BLOCKSIZE];
+    unsigned char freeBlock[BLOCKSIZE];
+    unsigned char superblock[BLOCKSIZE];
+
+    if (readBlock(mountedDisk, inodeBlock, inode) < 0)
+        return -1;
+    if (!isDirectory(inode) && freeDataBlocks(inodeBlock) < 0)
+        return -1;
+    if (readBlock(mountedDisk, 0, superblock) < 0)
+        return -1;
+
+    memset(freeBlock, 0, BLOCKSIZE);
+    freeBlock[0] = 4;
+    freeBlock[1] = 0x44;
+    freeBlock[2] = superblock[2];
+    superblock[2] = inodeBlock;
+    if (writeBlock(mountedDisk, inodeBlock, freeBlock) < 0 ||
+        writeBlock(mountedDisk, 0, superblock) < 0)
+        return -1;
+    return 0;
+}
+
+int removeChildren(int directoryBlock) {
+    unsigned char block[BLOCKSIZE];
+    int children[256];
+    int count = 0;
+
+    for (int i = 1; i < numBlocks; i++) {
+        if (readBlock(mountedDisk, i, block) == 0 && block[0] == 2 &&
+            block[1] == 0x44 && parentOf(block) == directoryBlock)
+            children[count++] = i;
+    }
+    for (int i = 0; i < count; i++) {
+        if (readBlock(mountedDisk, children[i], block) < 0)
+            return -1;
+        if (isDirectory(block) && removeChildren(children[i]) < 0)
+            return -1;
+        if (freeInode(children[i]) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+int tfs_createDir(char *dirName) {
+    char baseName[16];
+    int parentBlock;
+
+    if (mountedDisk < 0 || dirName == NULL)
+        return -1;
+    parentBlock = findParent(dirName, baseName);
+    if (parentBlock < 0 || !validName(baseName) ||
+        findChild(parentBlock, baseName, 0) >= 0)
+        return -1;
+    return createFile(baseName, parentBlock, 1) < 0 ? -1 : 0;
+}
+
+int tfs_removeDir(char *dirName) {
+    unsigned char block[BLOCKSIZE];
+    char baseName[16];
+    int parentBlock;
+    int directoryBlock;
+
+    if (mountedDisk < 0 || dirName == NULL)
+        return -1;
+    parentBlock = findParent(dirName, baseName);
+    directoryBlock = findChild(parentBlock, baseName, 1);
+    if (parentBlock < 0 || directoryBlock < 0 ||
+        readBlock(mountedDisk, directoryBlock, block) < 0)
+        return -1;
+    for (int i = 1; i < numBlocks; i++) {
+        if (readBlock(mountedDisk, i, block) == 0 && block[0] == 2 &&
+            block[1] == 0x44 && parentOf(block) == directoryBlock)
+            return -1;
+    }
+    return freeInode(directoryBlock);
+}
+
+int tfs_removeAll(char *dirName) {
+    unsigned char block[BLOCKSIZE];
+    char baseName[16];
+    int parentBlock;
+    int directoryBlock;
+
+    if (mountedDisk < 0 || dirName == NULL)
+        return -1;
+    parentBlock = findParent(dirName, baseName);
+    directoryBlock = findChild(parentBlock, baseName, 1);
+    if (parentBlock < 0 || directoryBlock < 0 ||
+        readBlock(mountedDisk, directoryBlock, block) < 0)
+        return -1;
+    if (removeChildren(directoryBlock) < 0)
+        return -1;
+    return freeInode(directoryBlock);
+}
+
+void tfs_displayFragments(void) {
+    unsigned char block[BLOCKSIZE];
+
+    if (mountedDisk < 0)
+        return;
+    for (int i = 0; i < numBlocks; i++) {
+        if (readBlock(mountedDisk, i, block) < 0)
+            return;
+        printf("Block %d: %s\n", i,
+               block[0] == 1 ? "superblock" :
+               block[0] == 2 ? "inode" :
+               block[0] == 3 ? "data" :
+               block[0] == 4 ? "free" : "unknown");
+    }
+}
+
+int tfs_defrag(void) {
+    unsigned char disk[256][BLOCKSIZE];
+    int blockMap[256];
+    int nextBlock = 2;
+
+    if (mountedDisk < 0)
+        return -1;
+    for (int i = 0; i < MAX_OPEN_FILES; i++)
+        if (fdTable[i].in_use)
+            return -1;
+    for (int i = 0; i < numBlocks; i++) {
+        blockMap[i] = -1;
+        if (readBlock(mountedDisk, i, disk[i]) < 0)
+            return -1;
+    }
+    for (int i = 2; i < numBlocks; i++) {
+        if (disk[i][0] == 2 || disk[i][0] == 3) {
+            blockMap[i] = nextBlock;
+            if (nextBlock != i)
+                memcpy(disk[nextBlock], disk[i], BLOCKSIZE);
+            nextBlock++;
+        }
+    }
+    for (int i = 2; i < nextBlock; i++) {
+        if (disk[i][2] != 0)
+            disk[i][2] = blockMap[disk[i][2]];
+    }
+    disk[0][2] = nextBlock < numBlocks ? nextBlock : 0;
+    for (int i = nextBlock; i < numBlocks; i++) {
+        memset(disk[i], 0, BLOCKSIZE);
+        disk[i][0] = 4;
+        disk[i][1] = 0x44;
+        disk[i][2] = i + 1 < numBlocks ? i + 1 : 0;
+    }
+    for (int i = 0; i < numBlocks; i++)
+        if (writeBlock(mountedDisk, i, disk[i]) < 0)
+            return -1;
+    return 0;
+}

@@ -1,0 +1,99 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "tinyFS.h"
+
+int fillBufferWithPhrase(char *phrase, char *buffer, int size) {
+    int index = 0;
+    int i;
+
+    if (phrase == NULL || buffer == NULL || size <= 0 || size < strlen(phrase))
+        return -1;
+
+    while (index < size) {
+        for (i = 0; phrase[i] != '\0' && index + i < size; i++)
+            buffer[index + i] = phrase[i];
+        index += i;
+    }
+    buffer[size - 1] = '\0';
+    return 0;
+}
+
+int main(void) {
+    char readBuffer;
+    char *afileContent;
+    char *bfileContent;
+    fileDescriptor aFD;
+    fileDescriptor bFD;
+    int afileSize = 200;
+    int bfileSize = 1000;
+
+    afileContent = malloc(afileSize);
+    bfileContent = malloc(bfileSize);
+    if (afileContent == NULL || bfileContent == NULL)
+        return 1;
+
+    fillBufferWithPhrase("hello world from (a) file ", afileContent, afileSize);
+    fillBufferWithPhrase("(b) file content ", bfileContent, bfileSize);
+
+    if (tfs_mount(DEFAULT_DISK_NAME) < 0) {
+        if (tfs_mkfs(DEFAULT_DISK_NAME, DEFAULT_DISK_SIZE) < 0 ||
+            tfs_mount(DEFAULT_DISK_NAME) < 0) {
+            free(afileContent);
+            free(bfileContent);
+            return 1;
+        }
+    }
+
+    aFD = tfs_openFile("afile");
+    if (aFD < 0)
+        return 1;
+
+    if (tfs_readByte(aFD, &readBuffer) < 0) {
+        if (tfs_writeFile(aFD, afileContent, afileSize) < 0)
+            return 1;
+        printf("Successfully written to afile\n");
+    } else {
+        printf("afile: %c", readBuffer);
+        while (tfs_readByte(aFD, &readBuffer) == 0)
+            printf("%c", readBuffer);
+        printf("\n");
+    }
+    tfs_closeFile(aFD);
+
+    aFD = tfs_openFile("afile");
+    if (aFD >= 0) {
+        tfs_deleteFile(aFD);
+        printf("afile deleted\n");
+    }
+
+    bFD = tfs_openFile("bfile");
+    if (bFD < 0 || tfs_writeFile(bFD, bfileContent, bfileSize) < 0)
+        return 1;
+    tfs_closeFile(bFD);
+
+    printf("Directory:\n");
+    tfs_readdir();
+    printf("Fragments before defrag:\n");
+    tfs_displayFragments();
+    if (tfs_defrag() == 0)
+        printf("Defragmentation complete\n");
+    printf("Fragments after defrag:\n");
+    tfs_displayFragments();
+
+    if (tfs_createDir("docs") == 0) {
+        bFD = tfs_openFile("docs/readme");
+        if (bFD >= 0) {
+            tfs_writeFile(bFD, "directory file", 15);
+            tfs_closeFile(bFD);
+        }
+        tfs_removeAll("docs");
+    }
+
+    tfs_unmount();
+    free(afileContent);
+    free(bfileContent);
+    printf("end of demo\n");
+    return 0;
+}
