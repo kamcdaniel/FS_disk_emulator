@@ -82,13 +82,26 @@ int main(void) {
     printf("Fragments after defrag:\n");
     tfs_displayFragments();
 
-    if (tfs_createDir("docs") == 0) {
-        bFD = tfs_openFile("docs/readme");
-        if (bFD >= 0) {
-            tfs_writeFile(bFD, "directory file", 15);
+    tfs_removeAll("/docs");
+    if (tfs_createDir("/docs") == 0) {
+        printf("PASS: created /docs\n");
+        bFD = tfs_openFile("/docs/readme");
+        if (bFD >= 0 && tfs_writeFile(bFD, "directory file", 15) == 0) {
+            printf("PASS: wrote /docs/readme\n");
             tfs_closeFile(bFD);
+        } else {
+            printf("FAIL: could not write /docs/readme\n");
         }
-        tfs_removeAll("docs");
+        if (tfs_removeDir("/docs") < 0)
+            printf("PASS: non-empty /docs was not removed\n");
+        if (tfs_removeAll("/docs") == 0)
+            printf("PASS: removed /docs recursively\n");
+        else
+            printf("FAIL: could not remove /docs recursively\n");
+        if (tfs_openFile("/docs/readme") < 0)
+            printf("PASS: /docs/readme no longer exists\n");
+    } else {
+        printf("FAIL: could not create /docs\n");
     }
 
     tfs_unmount();
