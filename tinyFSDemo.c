@@ -73,6 +73,25 @@ int main(void) {
         return 1;
     tfs_closeFile(bFD);
 
+    bFD = tfs_openFile("bfile");
+    if (bFD >= 0 && tfs_seek(bFD, 0) == 0)
+        printf("PASS: seek moved to beginning of bfile\n");
+    else
+        printf("FAIL: seek failed\n");
+    if (bFD >= 0 && tfs_rename(bFD, "cfile") == 0)
+        printf("PASS: renamed bfile to cfile\n");
+    else
+        printf("FAIL: rename failed\n");
+    if (bFD >= 0)
+        tfs_closeFile(bFD);
+    bFD = tfs_openFile("cfile");
+    if (bFD >= 0) {
+        printf("PASS: opened renamed cfile\n");
+        tfs_closeFile(bFD);
+    } else {
+        printf("FAIL: could not open renamed cfile\n");
+    }
+
     printf("Directory:\n");
     tfs_readdir();
     printf("Fragments before defrag:\n");
